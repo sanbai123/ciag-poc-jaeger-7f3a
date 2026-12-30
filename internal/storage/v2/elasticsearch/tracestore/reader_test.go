@@ -1,0 +1,383 @@
+// Copyright (c) 2025 The Jaeger Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package tracestore
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"iter"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.uber.org/zap"
+
+	builder "github.com/jaegertracing/jaeger/internal/expression"
+	"github.com/jaegertracing/jaeger/internal/storage/v2/api/tracestore"
+	"github.com/jaegertracing/jaeger/internal/storage/v2/elasticsearch/tracestore/core"
+	"github.com/jaegertracing/jaeger/internal/storage/v2/elasticsearch/tracestore/core/dbmodel"
+	"github.com/jaegertracing/jaeger/internal/storage/v2/elasticsearch/tracestore/core/mocks"
+)
+
+// TestTraceReader_SearchCapabilities pins the declaration the query service reads before it
+// dispatches: the search query adds its process.serviceName clause only when the query
+// carries a service name, so Elasticsearch/OpenSearch answers a query that omits it (RFC
+// 0013), and it declares the part of the structured filter model it lowers (RFC 0005 §7).
+func TestTraceReader_SearchCapabilities(t *testing.T) {
+	caps, err := (&TraceReader{}).SearchCapabilities(context.Background())
+	require.NoError(t, err)
+	filter := core.FilterCapabilities()
+	assert.Equal(t, tracestore.SearchCapabilities{
+		WithoutServiceName:  true,
+		SameSpanConjunction: true,
+		Filter:              &filter,
+		SpanSearch:          true,
+		SpanSorting:         true,
+		Paginated:           true,
+	}, caps)
+}
+
+func TestTraceReader_GetServices(t *testing.T) {
+	coreReader := &mocks.Reader{}
+	reader := TraceReader{spanReader: coreReader}
+	services := []string{"service1", "service2"}
+	coreReader.On("GetServices", mock.Anything).Return(services, nil)
+	actual, err := reader.GetServices(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, services, actual)
+}
+
+func TestTraceReader_GetOperations(t *testing.T) {
+	coreReader := &mocks.Reader{}
+	reader := TraceReader{spanReader: coreReader}
+	operations := []dbmodel.Operation{
+		{
+			Name:     "op-1",
+			SpanKind: "kind--1",
+		},
+		{
+			Name:     "op-2",
+			SpanKind: "kind--2",
+		},
+	}
+	coreReader.On("GetOperations", mock.Anything, mock.Anything).Return(operations, nil)
+	expected := []tracestore.Operation{
+		{
+			Name:     "op-1",
+			SpanKind: "kind--1",
+		},
+		{
+			Name:     "op-2",
+			SpanKind: "kind--2",
+		},
+	}
+	actual, err := reader.GetOperations(context.Background(), tracestore.OperationQueryParams{})
+	require.NoError(t, err)
+	require.Equal(t, expected, actual)
+}
+
+func TestTraceReader_GetOperations_Error(t *testing.T) {
+	coreReader := &mocks.Reader{}
+	reader := TraceReader{spanReader: coreReader}
+	coreReader.On("GetOperations", mock.Anything, mock.Anything).Return(nil, errors.New("error"))
+	operations, err := reader.GetOperations(context.Background(), tracestore.OperationQueryParams{})
+	require.EqualError(t, err, "error")
+	require.Nil(t, operations)
+}
+
+func TestTraceReader_GetTraces(t *testing.T) {
+	coreReader := &mocks.Reader{}
+	reader := TraceReader{spanReader: coreReader}
+	tracesStr, spanStr := loadFixtures(t, 1)
+	var span dbmodel.Span
+	require.NoError(t, json.Unmarshal(spanStr, &span))
+	batch := []dbmodel.Span{span}
+	span.TraceID = "00000000000000020000000000000000"
+	batch2 := []dbmodel.Span{span}
+	coreReader.On("GetTraces", mock.Anything, mock.Anything).Return(spanBatches(nil, batch, batch2))
+	traces := reader.GetTraces(context.Background(), tracestore.GetTraceParams{})
+	var got []ptrace.Traces
+	for td, err := range traces {
+		require.NoError(t, err)
+		got = append(got, td...)
+		break
+	}
+	require.Len(t, got, 1)
+	testTraces(t, tracesStr, got[0])
+	coreReader.AssertExpectations(t)
+}
+
+// The reader passes the start and the end of each parameter to the core reader with its trace
+// ID, also when two parameters name the same trace.
+func TestTraceReader_GetTraces_PassesTimeRanges(t *testing.T) {
+	start := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	coreReader := &mocks.Reader{}
+	coreReader.On("GetTraces", mock.Anything, []core.TraceLookup{
+		{
+			TraceID: "00000000000000010000000000000000",
+			TimeRange: core.TimeRange{
+				Start: start,
+				End:   start.Add(time.Hour),
+			},
+		},
+		{
+			TraceID: "00000000000000020000000000000000",
+		},
+		{
+			TraceID: "00000000000000010000000000000000",
+			TimeRange: core.TimeRange{
+				Start: start.Add(48 * time.Hour),
+			},
+		},
+	}).Return(spanBatches(nil))
+	reader := TraceReader{spanReader: coreReader}
+
+	for _, err := range reader.GetTraces(context.Background(),
+		tracestore.GetTraceParams{
+			TraceID: pcommon.TraceID{0, 0, 0, 0, 0, 0, 0, 1},
+			Start:   start,
+			End:     start.Add(time.Hour),
+		},
+		tracestore.GetTraceParams{
+			TraceID: pcommon.TraceID{0, 0, 0, 0, 0, 0, 0, 2},
+		},
+		tracestore.GetTraceParams{
+			TraceID: pcommon.TraceID{0, 0, 0, 0, 0, 0, 0, 1},
+			Start:   start.Add(48 * time.Hour),
+		},
+	) {
+		require.NoError(t, err)
+	}
+	coreReader.AssertExpectations(t)
+}
+
+// TestTraceReader_YieldsEachBatchAsChunk checks that the reader passes on every batch of the
+// core reader as one chunk, and asks for a batch only after the consumer took the one before
+// it.
+func TestTraceReader_YieldsEachBatchAsChunk(t *testing.T) {
+	const traceID = "00000000000000010000000000000000"
+	batches := [][]dbmodel.Span{
+		{{TraceID: traceID, SpanID: "0000000000000001"}, {TraceID: traceID, SpanID: "0000000000000002"}},
+		{{TraceID: traceID, SpanID: "0000000000000003"}},
+	}
+	batchesYielded := 0
+	coreReader := &mocks.Reader{}
+	coreReader.On("GetTraces", mock.Anything, mock.Anything).Return(iter.Seq2[[]dbmodel.Span, error](
+		func(yield func([]dbmodel.Span, error) bool) {
+			for _, batch := range batches {
+				batchesYielded++
+				if !yield(batch, nil) {
+					return
+				}
+			}
+		},
+	))
+	reader := TraceReader{spanReader: coreReader}
+
+	var spanCounts []int
+	for chunk, err := range reader.GetTraces(context.Background(), tracestore.GetTraceParams{}) {
+		require.NoError(t, err)
+		require.Len(t, chunk, 1)
+		spanCounts = append(spanCounts, chunk[0].SpanCount())
+	}
+	assert.Equal(t, []int{2, 1}, spanCounts)
+
+	batchesYielded = 0
+	for _, err := range reader.GetTraces(context.Background(), tracestore.GetTraceParams{}) {
+		require.NoError(t, err)
+		break
+	}
+	assert.Equal(t, 1, batchesYielded, "the second batch must not be requested after the consumer stopped")
+}
+
+func spanBatches(err error, batches ...[]dbmodel.Span) iter.Seq2[[]dbmodel.Span, error] {
+	return func(yield func([]dbmodel.Span, error) bool) {
+		for _, batch := range batches {
+			if !yield(batch, nil) {
+				return
+			}
+		}
+		if err != nil {
+			yield(nil, err)
+		}
+	}
+}
+
+func TestTraceReader_GetTraces_Errors(t *testing.T) {
+	tests := []struct {
+		name        string
+		expectedErr string
+		spans       []dbmodel.Span
+		err         error
+	}{
+		{
+			name:        "some error from core reader",
+			expectedErr: "some error",
+			err:         errors.New("some error"),
+		},
+		{
+			name: "conversion error",
+			spans: []dbmodel.Span{
+				{
+					TraceID: "wrong-trace-id",
+				},
+			},
+			expectedErr: "encoding/hex: invalid byte: U+0077 'w'",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			coreReader := &mocks.Reader{}
+			reader := TraceReader{spanReader: coreReader}
+			if tt.err != nil {
+				coreReader.On("GetTraces", mock.Anything, mock.Anything).Return(spanBatches(tt.err))
+			} else {
+				coreReader.On("GetTraces", mock.Anything, mock.Anything).Return(spanBatches(nil, tt.spans))
+			}
+			var errs []error
+			for traces, err := range reader.GetTraces(context.Background(), tracestore.GetTraceParams{}) {
+				assert.Nil(t, traces)
+				errs = append(errs, err)
+			}
+			require.Len(t, errs, 1)
+			require.ErrorContains(t, errs[0], tt.expectedErr)
+			coreReader.AssertExpectations(t)
+		})
+	}
+}
+
+// A found trace ID carries the search window as its time range, so that a lookup by the
+// found ID reads the same indices as the search did.
+func TestTraceReader_FindTraceIDs(t *testing.T) {
+	start := time.UnixMicro(1_700_000_000_000_000).UTC()
+	end := start.Add(time.Hour)
+	coreReader := &mocks.Reader{}
+	coreReader.On("FindTraceIDs", mock.Anything, mock.Anything).Return([]dbmodel.TraceID{
+		"00000000000000010000000000000000",
+		"00000000000000020000000000000000",
+		"00000000000000030000000000000000",
+	}, nil)
+	reader := TraceReader{spanReader: coreReader}
+	expected := []tracestore.FoundTraceID{
+		{TraceID: fromDBTraceId(t, "00000000000000010000000000000000").TraceID, Start: start, End: end},
+		{TraceID: fromDBTraceId(t, "00000000000000020000000000000000").TraceID, Start: start, End: end},
+		{TraceID: fromDBTraceId(t, "00000000000000030000000000000000").TraceID, Start: start, End: end},
+	}
+	var found []tracestore.FoundTraceID
+	for chunk, err := range reader.FindTraceIDs(context.Background(), tracestore.TraceQueryParams{
+		Attributes:   pcommon.NewMap(),
+		StartTimeMin: start,
+		StartTimeMax: end,
+	}) {
+		require.NoError(t, err)
+		require.Empty(t, chunk.NextPageToken)
+		found = append(found, chunk.Results...)
+	}
+	require.Equal(t, expected, found)
+	coreReader.AssertExpectations(t)
+}
+
+func TestTraceReader_FindTraceIDs_Error(t *testing.T) {
+	tests := []struct {
+		name                   string
+		errFromCoreReader      error
+		traceIdsFromCoreReader []dbmodel.TraceID
+		expectedErr            string
+	}{
+		{
+			name:              "some error from core reader",
+			errFromCoreReader: errors.New("some error from core reader"),
+			expectedErr:       "some error from core reader",
+		},
+		{
+			name:                   "wrong trace id sent from core reader",
+			traceIdsFromCoreReader: []dbmodel.TraceID{"wrong-id"},
+			expectedErr:            "encoding/hex: invalid byte: U+0077 'w'",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			coreReader := &mocks.Reader{}
+			attrs := pcommon.NewMap()
+			attrs.PutStr("key1", "val1")
+			ts := time.Now()
+			traceQueryParams := tracestore.TraceQueryParams{
+				Attributes:    attrs,
+				StartTimeMin:  ts,
+				ServiceName:   "testing-service-name",
+				OperationName: "testing-operation-name",
+				StartTimeMax:  ts.Add(1 * time.Hour),
+				DurationMin:   1 * time.Hour,
+				DurationMax:   1 * time.Hour,
+				SearchDepth:   10,
+			}
+			dbTraceQueryParams := dbmodel.TraceQueryParameters{
+				Tags:          map[string]string{"key1": "val1"},
+				StartTimeMin:  ts,
+				ServiceName:   "testing-service-name",
+				OperationName: "testing-operation-name",
+				StartTimeMax:  ts.Add(1 * time.Hour),
+				DurationMin:   1 * time.Hour,
+				DurationMax:   1 * time.Hour,
+				SearchDepth:   10,
+			}
+			coreReader.On("FindTraceIDs", mock.Anything, dbTraceQueryParams).Return(test.traceIdsFromCoreReader, test.errFromCoreReader)
+			reader := TraceReader{spanReader: coreReader}
+			var errs []error
+			for chunk, err := range reader.FindTraceIDs(context.Background(), traceQueryParams) {
+				assert.Empty(t, chunk.Results)
+				assert.Empty(t, chunk.NextPageToken)
+				errs = append(errs, err)
+			}
+			require.Len(t, errs, 1)
+			require.ErrorContains(t, errs[0], test.expectedErr)
+			coreReader.AssertExpectations(t)
+		})
+	}
+}
+
+// TestTraceReader_FindTraceIDs_Filter checks that a structured filter reaches the core
+// reader as the expression tree it is. The query service keeps it mutually exclusive with
+// the legacy predicate fields, so those travel empty alongside it.
+func TestTraceReader_FindTraceIDs_Filter(t *testing.T) {
+	filter := (builder.Predicate{}).Span().Duration.Gt("2s")
+	ts := time.Now()
+	coreReader := &mocks.Reader{}
+	coreReader.On("FindTraceIDs", mock.Anything, dbmodel.TraceQueryParameters{
+		Tags:         map[string]string{},
+		StartTimeMin: ts,
+		StartTimeMax: ts.Add(time.Hour),
+		Filter:       filter,
+	}).Return([]dbmodel.TraceID{}, nil)
+	reader := TraceReader{spanReader: coreReader}
+	for _, err := range reader.FindTraceIDs(context.Background(), tracestore.TraceQueryParams{
+		Attributes:   pcommon.NewMap(),
+		StartTimeMin: ts,
+		StartTimeMax: ts.Add(time.Hour),
+		Filter:       filter,
+	}) {
+		require.NoError(t, err)
+	}
+	coreReader.AssertExpectations(t)
+}
+
+func Test_NewTraceReader(t *testing.T) {
+	reader := NewTraceReader(core.SpanReaderParams{
+		Logger: zap.NewNop(),
+	})
+	assert.IsType(t, &core.SpanReader{}, reader.spanReader)
+}
+
+func fromDBTraceId(t *testing.T, traceID dbmodel.TraceID) tracestore.FoundTraceID {
+	traceId, err := traceID.ToOTEL()
+	require.NoError(t, err)
+	return tracestore.FoundTraceID{
+		TraceID: traceId,
+	}
+}

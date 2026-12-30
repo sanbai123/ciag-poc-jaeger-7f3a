@@ -1,0 +1,28 @@
+{
+  "method": "POST",
+  "path": "/jaeger-sampling-read/_search",
+  "query": {
+    "ignore_unavailable": [
+      "true"
+    ],
+    "rest_total_hits_as_int": [
+      "true"
+    ]
+  },
+  "body": {
+    "query": {
+      "exists": {
+        "field": "probabilitiesandqps.Hostname"
+      }
+    },
+    "size": 10,
+    "sort": [
+      {
+        "timestamp": {
+          "order": "desc",
+          "unmapped_type": "date"
+        }
+      }
+    ]
+  }
+}

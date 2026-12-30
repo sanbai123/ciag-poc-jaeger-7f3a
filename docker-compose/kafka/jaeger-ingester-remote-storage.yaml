@@ -1,0 +1,64 @@
+# Copyright (c) 2026 The Jaeger Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+# This config is needed because config-kafka-ingester.yaml uses memory storage,
+# but this docker-compose setup uses jaeger-remote-storage (grpc).
+# Based on config-kafka-ingester.yaml with grpc storage backend.
+
+service:
+  extensions: [jaeger_storage, healthcheckv2]
+  pipelines:
+    traces:
+      receivers: [kafka]
+      processors: []
+      exporters: [jaeger_storage_exporter]
+  telemetry:
+    resource:
+      attributes:
+        - name: service.name
+          value: jaeger_ingester
+    logs:
+      level: info
+
+extensions:
+  healthcheckv2:
+    use_v2: true
+    http:
+      endpoint: 0.0.0.0:14133
+
+  jaeger_storage:
+    backends:
+      some_storage:
+        grpc:
+          endpoint: jaeger-remote-storage:17271
+          tls:
+            insecure: true
+
+receivers:
+  kafka:
+    brokers:
+      - ${env:KAFKA_BROKER:-kafka:9092}
+    traces:
+      topics:
+        - ${env:KAFKA_TOPIC:-jaeger-spans}
+      encoding: ${env:KAFKA_ENCODING:-otlp_proto}
+    initial_offset: earliest
+
+processors:
+
+exporters:
+  jaeger_storage_exporter:
+    trace_storage: some_storage
+    queue:
+      enabled: true
+      sizer: requests
+      num_consumers: 1
+      queue_size: 8192
+      block_on_overflow: true
+      wait_for_result: false
+      batch:
+        enabled: true
+        sizer: items
+        min_size: 8192
+        max_size: 0
+        flush_timeout: 200ms
