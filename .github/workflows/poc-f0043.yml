@@ -1,0 +1,109 @@
+name: poc f0043
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      parallel: ${{ steps.mode.outputs.parallel }}
+    steps:
+      - name: Determine execution mode
+        id: mode
+        env:
+          # The org-membership and merged-PR checks below call the GitHub API
+          # through gh, which needs a token even for read-only queries.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PARALLEL=false
+
+          # Parallel for push to main
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
+            echo "Parallel: push to main"
+            PARALLEL=true
+          else
+            echo "Not triggered by push to main (event=${{ github.event_name }}, ref=${{ github.ref }})"
+          fi
+
+          # Parallel for merge queue
+          if [[ "${{ github.event_name }}" == "merge_group" ]]; then
+            echo "Parallel: merge_group event"
+            PARALLEL=true
+          else
+            echo "Not a merge_group event (event=${{ github.event_name }})"
+          fi
+
+          # PR-specific checks (org membership, labels, and PR author login are only meaningful on pull_request events)
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            # Parallel for org members.
+            # Use a live API call because author_association from the event payload is
+            # unreliable — it reports CONTRIBUTOR for org members who don't have direct
+            # repo access via a team.  Fall back to author_association when the API call
+            # fails (e.g. insufficient token permissions for fork PRs).
+            PR_AUTHOR="${{ github.event.pull_request.user.login }}"
+            AUTHOR_ASSOC="${{ github.event.pull_request.author_association }}"
+            if gh api --silent "orgs/jaegertracing/members/$PR_AUTHOR" 2>/dev/null; then
+              echo "Parallel: org member ($PR_AUTHOR, verified via API)"
+              PARALLEL=true
+            elif [[ "$AUTHOR_ASSOC" == "MEMBER" || "$AUTHOR_ASSOC" == "OWNER" || "$AUTHOR_ASSOC" == "COLLABORATOR" ]]; then
+              echo "Parallel: trusted author ($PR_AUTHOR, author_association=$AUTHOR_ASSOC)"
+              PARALLEL=true
+            else
+              # The org membership API check can fail for private org members when using a
+              # restricted fork-PR token (the token is not an org member itself, so GitHub
+              # returns a 302 → redirect to public_members which yields 404 for private
+              # members).  author_association also misreports CONTRIBUTOR instead of MEMBER
+              # for org members without direct per-repo team access.
+              #
+              # Fallback: use the Search API (works with any read-only token) to count the
+              # author's merged PRs.  5+ merged PRs is a reliable trust signal that does not
+              # require org-scope permissions.
+              #
+              # Validate username before using it in a URL query (GitHub usernames are
+              # alphanumeric + hyphens, max 39 chars; reject anything that deviates).
+              MERGED_COUNT=0
+              if [[ "$PR_AUTHOR" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]{0,37}[a-zA-Z0-9]$|^[a-zA-Z0-9]$ ]]; then
+                MERGED_COUNT=$(gh api \
+                  "search/issues?q=repo:jaegertracing/jaeger+is:pr+is:merged+author:$PR_AUTHOR&per_page=1" \
+                  --jq '.total_count' 2>/dev/null || echo "0")
+              else
+                echo "Skipping merged-PR check: unexpected username format ($PR_AUTHOR)"
+              fi
+              if [[ "${MERGED_COUNT:-0}" -ge 5 ]]; then
+                echo "Parallel: established contributor ($PR_AUTHOR, merged PRs=$MERGED_COUNT)"
+                PARALLEL=true
+              else
+                echo "Not a trusted author ($PR_AUTHOR, author_association=$AUTHOR_ASSOC, merged PRs=${MERGED_COUNT:-0})"
+              fi
+            fi
+
+            # Parallel for known bots (dependency update automation, Copilot agent, and
+            # the ysh-bot maintainer automation account that authors agent-generated PRs).
+            # "Copilot" is the user.login for the copilot-swe-agent[bot] GitHub App; GitHub
+            # Search API returns 422 for that login so the merged-PR fallback cannot detect it.
+            if [[ "$PR_AUTHOR" == "dependabot[bot]" || "$PR_AUTHOR" == "renovate-bot" || "$PR_AUTHOR" == "Copilot" || "$PR_AUTHOR" == "ysh-bot" ]]; then
+              echo "Parallel: bot PR author ($PR_AUTHOR)"
+              PARALLEL=true
+            else
+              echo "Not a known bot (PR author=$PR_AUTHOR)"
+            fi
+
+            # Parallel if the ci:parallel label is applied to the PR.
+            # NOTE: re-running jobs does not refresh the event payload; a new run is needed
+            # to pick up labels added after the workflow was first triggered.
+            PR_LABELS="${{ join(github.event.pull_request.labels.*.name, ', ') }}"
+            echo "PR labels: ${PR_LABELS:-<none>}"
+            if [[ "${{ contains(github.event.pull_request.labels.*.name, 'ci:parallel') }}" == "true" ]]; then
+              echo "Parallel: ci:parallel label found"
+              PARALLEL=true
+            else
+              echo "ci:parallel label not found in: ${PR_LABELS:-<none>}"
+            fi
+          else
+            echo "Not a pull_request event — skipping PR-specific checks"
+          fi
+
+          echo "parallel=$PARALLEL" >> "$GITHUB_OUTPUT"
+          echo "Execution mode: parallel=$PARALLEL"
